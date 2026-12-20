@@ -1,0 +1,42 @@
+# quant_lab/riskaware.yaml — Declarative Hard Risk Control Configuration
+# Inspired by jackson-cmd/risk-aware-trading-agents & FinRL-Trading Dual-Speed Risk Control
+version: "1.0"
+
+execution:
+  rebalance_days: 21          # Monthly Walk-Forward rebalancing cadence
+  commission_bps: 5.0         # Realistic institutional/retail commission (5 bps per side)
+  slippage_bps: 5.0           # Bid-ask & market impact slippage (5 bps per side -> 10 bps total per side on turnover)
+  rf_annual: 0.038            # Risk-free cash sleeve return (3.8% annual)
+  lookback_days: 252          # Strictly Point-in-Time lookback window (<= t)
+  min_history_days: 126       # Minimum history required before first trade
+
+constraints:
+  max_single_weight: 0.35     # Hard cap on any single asset weight
+  min_cash_floor_risk_on: 0.00
+  min_cash_floor_cautious: 0.25
+  min_cash_floor_risk_off: 0.55
+
+dual_speed_risk:
+  # Slow Regime Speed: 26-week (130 trading days) SPY trend + VIX level
+  slow_trend_window_days: 130
+  vix_caution_threshold: 22.0
+  vix_crisis_threshold: 30.0
+  vix_extreme_threshold: 38.0
+  exposure_risk_on: 1.00
+  exposure_cautious: 0.70
+  exposure_risk_off: 0.40
+
+  # Fast Shock Speed: 3-day acute market drop or VIX spike + Trailing Stop Cooldown
+  fast_shock_window_days: 3
+  fast_shock_spy_drop_pct: -0.045
+  fast_shock_vix_spike_pct: 0.28
+  fast_shock_exposure_cap: 0.45
+  portfolio_trailing_dd_trigger: 0.12
+  cooldown_days: 10
+  cooldown_exposure_cap: 0.55
+
+qubo:
+  risk_aversion_q: 2.5
+  turnover_gamma: 0.12
+  num_reads: 120
+  seed: 42
