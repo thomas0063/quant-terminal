@@ -1,8 +1,21 @@
-streamlit
-yfinance
-pandas
-numpy
-matplotlib
-plotly
-scipy
-statsmodels
+# Core runtime dependencies for Quant Valuation & TradingAgents Terminal (B0 + D1 + Phase 1 + Phase 2)
+# Strictly lightweight & Streamlit Cloud (Linux Python 3.11-3.13) safe — zero heavy C++/Rust/LangChain stacks.
+streamlit>=1.36.0
+numpy>=1.26.0
+pandas>=2.1.0
+scipy>=1.11.0
+plotly>=5.20.0
+yfinance>=0.2.40
+requests>=2.31.0
+PyYAML>=6.0
+cryptography>=42.0
+
+# Optional local QUBO Simulated Annealing accelerators (commented out for Streamlit Cloud safety:
+# precompiled Linux wheels may lag newer Python releases and trigger C++ build failures.
+# When absent, `quant_lab/optimizers.py` automatically switches to the built-in pure NumPy
+# Metropolis-Hastings multi-restart Simulated Annealing solver with zero errors.)
+# dimod>=0.12
+# dwave-samplers>=1.4
+
+# Optional Google GenAI SDK (Phase 2 LLM client & fallback use lightweight `requests` REST directly)
+# google-genai>=1.0

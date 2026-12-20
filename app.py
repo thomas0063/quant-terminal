@@ -20,6 +20,25 @@ import scipy.stats as stats
 from scipy.stats import norm
 import scipy.optimize as sco
 
+_APP_ROOT_DIR = str(Path(__file__).resolve().parent)
+if _APP_ROOT_DIR not in sys.path:
+    sys.path.insert(0, _APP_ROOT_DIR)
+
+from quant_lab.portfolio_sanitizer import (
+    align_cross_market_prices,
+    format_shares,
+    format_signed_shares,
+    ledoit_wolf_shrinkage_cov,
+    normalize_ticker,
+    safe_parse_float,
+    sanitize_cash,
+    sanitize_fx_rate,
+    sanitize_holdings_rows,
+)
+from quant_lab.ui_tabs import render_moomoo_byok_tab, render_portfolio_lab_tab
+from quant_lab.trading_agents import render_phase2_grounded_committee_panel
+from quant_lab.phase4_lab import render_phase4_options_and_quantum_section
+
 
 # ==============================================================================
 # 0. V15.0 内置模块化计算引擎 (Single-File Standalone Edition for Streamlit Cloud)
@@ -5301,10 +5320,41 @@ def solve_portfolio_allocations(cov_matrix: np.ndarray, mean_returns: np.ndarray
     """
     通用现代投资组合理论求解器：
     求解 SLSQP 最大夏普切点组合 (Tangency)、全局最小方差组合 (GMV) 与 桥水风险平价组合 (ERC)
+    🌟 B0 稳定化加固：支持 n==1 单资产解析解与奇异/非有限协方差自动正则化。
     """
+    mean_returns = np.asarray(mean_returns, dtype=float)
     n = len(mean_returns)
+    if n == 0:
+        empty = np.array([], dtype=float)
+        return {
+            "w_tan": empty, "w_gmv": empty, "w_erc": empty,
+            "ret_tan": float(rf), "vol_tan": 0.0,
+            "ret_gmv": float(rf), "vol_gmv": 0.0,
+            "ret_erc": float(rf), "vol_erc": 0.0,
+        }
+
+    cov_clean = np.asarray(cov_matrix, dtype=float)
+    if cov_clean.shape != (n, n) or not np.all(np.isfinite(cov_clean)):
+        cov_clean = np.eye(n, dtype=float) * 0.08
+    else:
+        cov_clean = 0.5 * (cov_clean + cov_clean.T) + np.eye(n, dtype=float) * 1e-6
+
+    if n == 1:
+        w1 = np.array([1.0], dtype=float)
+        vol1 = float(np.sqrt(max(float(cov_clean[0, 0]), 1e-6)))
+        ret1 = float(mean_returns[0]) if np.isfinite(mean_returns[0]) else float(rf)
+        return {
+            "w_tan": w1, "w_gmv": w1.copy(), "w_erc": w1.copy(),
+            "ret_tan": ret1, "vol_tan": vol1,
+            "ret_gmv": ret1, "vol_gmv": vol1,
+            "ret_erc": ret1, "vol_erc": vol1,
+        }
+
+    cov_matrix = cov_clean
     init_w = np.ones(n) / float(n)
-    bounds = tuple((0.02, 0.85) for _ in range(n))
+    min_b = min(0.02, 0.5 / float(n))
+    max_b = max(0.85, 1.0 / float(n) + 0.05)
+    bounds = tuple((min_b, min(1.0, max_b)) for _ in range(n))
     cons = ({'type': 'eq', 'fun': lambda w: np.sum(w) - 1.0})
 
     def port_vol_fn(w):
@@ -5641,62 +5691,129 @@ def run_cash_deployment_screener(
 def run_personal_portfolio_optimizer(holdings_list: list[dict], available_cash: float, risk_appetite: str, currency: str = "USD", rf: float = 0.038, usd_myr_rate: float = 4.45, lang_key: str = "zh") -> dict:
     """
     Mode 2: 实盘持仓诊断与再平衡引擎 (Black-Litterman 融合预期 + 桥水ERC/切点组合 + 整手调仓指令 + 跨国汇率折算)
+    🌟 模块 B0 全面热修：
+    - 统一安全数值解析（彻底根治 int(NaN) / 千分位逗号 / 空白行 ValueError 崩溃）
+    - 持仓股数升级为 float（原生支持美股碎股如 0.5 股，同时保留马股 1 Lot = 100 股规则）
+    - 自动标准化马股 4 位数字代码补全 .KL、美股 BRK-B 兼容、安全 FX/现金防除零
+    - 跨市场（Bursa + US）外连接日期对齐 + Ledoit-Wolf 收缩协方差防奇异矩阵
+    - 优雅支持单只持仓、0 持仓纯现金模式及无效标的容错跳过与中英双语提示
     """
-    cleaned = []
-    for h in holdings_list:
-        t = str(h.get("ticker") or h.get("Ticker") or h.get("symbol") or h.get("Symbol") or "").strip().upper()
-        raw_s = h.get("shares") if h.get("shares") is not None else h.get("Shares", 0)
-        s = int(raw_s or 0)
-        raw_c = h.get("avg_cost") if h.get("avg_cost") is not None else h.get("Avg_Cost", h.get("cost", 0.0))
-        c = float(raw_c or 0.0)
-        if t and s > 0:
-            cleaned.append({"ticker": t, "shares": s, "avg_cost": c})
+    base_ccy = "MYR" if str(currency or "USD").strip().upper().startswith("MYR") else "USD"
+    cash_clean = sanitize_cash(available_cash, default=0.0)
+    fx_clean = sanitize_fx_rate(usd_myr_rate, default=4.45)
+    rf_clean = safe_parse_float(rf, default=0.038, allow_negative=False)
+    cleaned, skipped_rows = sanitize_holdings_rows(holdings_list)
 
+    warnings_list: list[str] = []
+    if skipped_rows:
+        skip_detail = ", ".join(
+            str(item.get("ticker") or f"Row {int(item.get('row_index', 0)) + 1}")
+            for item in skipped_rows
+        )
+        warnings_list.append(
+            f"⚠️ 已自动跳过 {len(skipped_rows)} 条空白或无效持仓记录：{skip_detail}"
+            if lang_key == "zh" else
+            f"⚠️ Automatically skipped {len(skipped_rows)} blank or invalid holding rows: {skip_detail}"
+        )
+
+    # 场景 ⑦：0 持仓 + 纯现金 -> 优雅返回纯现金诊断与空仓模式指引，绝不报错崩溃
     if not cleaned:
-        return {"error": "Please provide at least one valid stock holding with shares > 0."}
+        if cash_clean > 0.0:
+            notice_msg = (
+                f"💵 当前账户无有效股票持仓，仅有可用现金 `{base_ccy} {cash_clean:,.2f}`。"
+                "建议切换至上方【模式 1：100% 现金空仓自动化全市场选股与资产配置】生成首建仓方案，或在本表添加持仓股票。"
+                if lang_key == "zh" else
+                f"💵 No active stock holdings detected (100% cash: `{base_ccy} {cash_clean:,.2f}`). "
+                "Switch to Mode 1 (100% Cash Blank Slate Screener) to build an initial allocation, or add holdings above."
+            )
+            return {
+                "cash_only_mode": True,
+                "notice": notice_msg,
+                "warnings": warnings_list,
+                "failed_tickers": [],
+                "diagnostics": {
+                    "total_equity": cash_clean,
+                    "total_mkt_val": 0.0,
+                    "available_cash": cash_clean,
+                    "unrealized_pnl": 0.0,
+                    "unrealized_pnl_pct": 0.0,
+                    "portfolio_beta": 0.0,
+                    "daily_var_95": 0.0,
+                    "daily_var_pct": 0.0,
+                    "curr_vol": 0.0,
+                    "curr_ret": rf_clean * 100.0,
+                    "target_vol": 0.0,
+                    "target_ret": rf_clean * 100.0,
+                    "target_sharpe": 0.0,
+                },
+                "rebalance_df": pd.DataFrame(
+                    columns=[
+                        "Ticker", "Native Price", "Current Shares", "Current Value",
+                        "Target Weight", "Target Shares", "Delta Shares",
+                        "Action Instruction", "Lot Constraint", "Estimated Cash Impact"
+                    ]
+                ),
+                "plot_data": {"tickers": [], "curr_vals": [], "tgt_vals": []},
+                "valid_pos": [],
+                "currency": base_ccy,
+                "usd_myr_rate": fx_clean,
+                "target_cash_reserve": cash_clean,
+            }
+        return {
+            "error": (
+                "请至少输入 1 只有效持仓股票（股数 > 0）或大于 0 的可用现金。"
+                if lang_key == "zh" else
+                "Please provide at least one valid stock holding (shares > 0) or positive available cash."
+            )
+        }
 
     def _eval_pos(h):
         sym = h["ticker"]
         try:
             eng = UltimateHardcoreEngine(sym)
             eng.run_valuation(0.05, 0.02)
+            native_px = safe_parse_float(getattr(eng, "price", 0.0), default=0.0, allow_negative=False)
+            if native_px <= 0.0:
+                raise ValueError(f"Invalid or missing market price for {sym}")
+
             hist = fetch_candlestick_history(sym)
-            if not hist.empty and len(hist) >= 20:
-                c = hist['Close']
-                mom_6m = float((c.iloc[-1] / c.iloc[max(0, len(c) - 120)] - 1.0) * 100.0) if len(c) >= 120 else float((c.iloc[-1] / c.iloc[0] - 1.0) * 100.0)
+            if hist is not None and not hist.empty and "Close" in hist.columns and len(hist["Close"].dropna()) >= 20:
+                c_ser = hist["Close"].dropna()
+                mom_6m = float((c_ser.iloc[-1] / max(float(c_ser.iloc[max(0, len(c_ser) - 120)]), 1e-6) - 1.0) * 100.0)
             else:
                 mom_6m = 5.0
 
-            mos = ((eng.fair_val - eng.price) / eng.price * 100.0) if (eng.price > 0 and eng.fair_val > 0) else 0.0
+            fv = safe_parse_float(getattr(eng, "fair_val", 0.0), default=0.0, allow_negative=False)
+            mos = ((fv - native_px) / native_px * 100.0) if (native_px > 0 and fv > 0) else 0.0
 
-            native_px = max(float(eng.price), 0.01)
-            native_cost = float(h["avg_cost"])
-            is_my = eng.is_malaysia
+            native_cost = safe_parse_float(h.get("avg_cost", 0.0), default=0.0, allow_negative=False)
+            is_my = bool(getattr(eng, "is_malaysia", sym.endswith(".KL")))
             native_curr = "MYR" if is_my else "USD"
 
-            if currency == "USD":
-                px_base = (native_px / usd_myr_rate) if is_my else native_px
-                cost_base = (native_cost / usd_myr_rate) if is_my else native_cost
+            if base_ccy == "USD":
+                px_base = (native_px / fx_clean) if is_my else native_px
+                cost_base = (native_cost / fx_clean) if is_my else native_cost
             else:
-                px_base = (native_px * usd_myr_rate) if not is_my else native_px
-                cost_base = (native_cost * usd_myr_rate) if not is_my else native_cost
+                px_base = (native_px * fx_clean) if not is_my else native_px
+                cost_base = (native_cost * fx_clean) if not is_my else native_cost
 
+            beta_val = safe_parse_float(getattr(eng, "beta", 1.0), default=1.0, allow_negative=False)
             return {
                 "ticker": sym,
-                "name": eng.name,
-                "shares": h["shares"],
+                "name": str(getattr(eng, "name", sym) or sym),
+                "shares": float(h["shares"]),
                 "avg_cost": native_cost,
                 "cost_base": cost_base,
                 "price": px_base,
                 "native_price": native_px,
                 "native_curr": native_curr,
-                "beta": max(float(eng.beta), 0.2),
+                "beta": max(beta_val, 0.2),
                 "is_malaysia": is_my,
-                "currency": currency,
-                "mom_6m": mom_6m,
-                "mos_pct": mos,
-                "fair_val": eng.fair_val,
-                "success": True
+                "currency": base_ccy,
+                "mom_6m": mom_6m if math.isfinite(mom_6m) else 5.0,
+                "mos_pct": mos if math.isfinite(mos) else 0.0,
+                "fair_val": fv,
+                "success": True,
             }
         except Exception as ex:
             return {"ticker": sym, "success": False, "error": str(ex)}
@@ -5705,40 +5822,95 @@ def run_personal_portfolio_optimizer(holdings_list: list[dict], available_cash: 
         pos_results = list(executor.map(_eval_pos, cleaned))
 
     valid_pos = [p for p in pos_results if p.get("success")]
+    failed_tickers = [
+        {"ticker": p["ticker"], "error": p.get("error", "Data unavailable")}
+        for p in pos_results if not p.get("success")
+    ]
+    if failed_tickers:
+        failed_names = ", ".join(f["ticker"] for f in failed_tickers)
+        warnings_list.append(
+            f"⚠️ 以下标的行情获取失败或代码无效，已安全跳过：{failed_names}（请检查代码拼写，马股请使用 4 位代码或加 `.KL` 后缀）"
+            if lang_key == "zh" else
+            f"⚠️ Failed to retrieve live market quotes for: {failed_names}. Skipped gracefully (verify ticker symbols; Bursa Malaysia uses 4-digit `.KL` codes)."
+        )
+
     if not valid_pos:
-        return {"error": "Failed to retrieve live market data for holdings."}
+        if cash_clean > 0.0:
+            return {
+                "cash_only_mode": True,
+                "notice": (
+                    f"⚠️ 所有输入股票代码均未能拉取到有效行情，已自动降级为纯现金视图（`{base_ccy} {cash_clean:,.2f}`）。请修正持仓代码后重试。"
+                    if lang_key == "zh" else
+                    f"⚠️ No valid market data retrieved for submitted tickers; degraded safely to cash-only view (`{base_ccy} {cash_clean:,.2f}`). Please verify ticker symbols."
+                ),
+                "warnings": warnings_list,
+                "failed_tickers": failed_tickers,
+                "diagnostics": {
+                    "total_equity": cash_clean,
+                    "total_mkt_val": 0.0,
+                    "available_cash": cash_clean,
+                    "unrealized_pnl": 0.0,
+                    "unrealized_pnl_pct": 0.0,
+                    "portfolio_beta": 0.0,
+                    "daily_var_95": 0.0,
+                    "daily_var_pct": 0.0,
+                    "curr_vol": 0.0,
+                    "curr_ret": rf_clean * 100.0,
+                    "target_vol": 0.0,
+                    "target_ret": rf_clean * 100.0,
+                    "target_sharpe": 0.0,
+                },
+                "rebalance_df": pd.DataFrame(
+                    columns=[
+                        "Ticker", "Native Price", "Current Shares", "Current Value",
+                        "Target Weight", "Target Shares", "Delta Shares",
+                        "Action Instruction", "Lot Constraint", "Estimated Cash Impact"
+                    ]
+                ),
+                "plot_data": {"tickers": [], "curr_vals": [], "tgt_vals": []},
+                "valid_pos": [],
+                "currency": base_ccy,
+                "usd_myr_rate": fx_clean,
+                "target_cash_reserve": cash_clean,
+            }
+        failed_msg = ", ".join(f["ticker"] for f in failed_tickers)
+        return {
+            "error": (
+                f"无法获取所选标的的实时行情数据（{failed_msg}），请检查股票代码是否正确（例如马股 `1155.KL`、美股 `NVDA` / `BRK-B`）。"
+                if lang_key == "zh" else
+                f"Failed to retrieve live market data for holdings ({failed_msg}). Please verify ticker symbols (e.g., `1155.KL`, `NVDA`, `BRK-B`)."
+            ),
+            "warnings": warnings_list,
+            "failed_tickers": failed_tickers,
+        }
 
     total_mkt_val = sum(p["shares"] * p["price"] for p in valid_pos)
-    total_cost_basis = sum(p["shares"] * p["cost_base"] for p in valid_pos)
-    total_equity = total_mkt_val + available_cash
-    unrealized_pnl = total_mkt_val - total_cost_basis
+    total_cost_basis = sum(p["shares"] * p["cost_base"] for p in valid_pos if p["cost_base"] > 0)
+    total_equity = total_mkt_val + cash_clean
+    unrealized_pnl = (total_mkt_val - total_cost_basis) if total_cost_basis > 0 else 0.0
     unrealized_pnl_pct = (unrealized_pnl / total_cost_basis * 100.0) if total_cost_basis > 0 else 0.0
 
-    current_weights = [p["shares"] * p["price"] / max(total_equity, 1.0) for p in valid_pos]
+    current_weights = [p["shares"] * p["price"] / max(total_equity, 1e-6) for p in valid_pos]
     port_beta = sum(w * p["beta"] for w, p in zip(current_weights, valid_pos))
 
     # Black-Litterman 融合预期收益率 (55% 动量趋势 + 45% DCF内在价值安全边际)
     mu_blended = []
     for p in valid_pos:
         mu_mom = float(np.clip(p["mom_6m"] / 100.0, -0.30, 0.80))
-        mu_fund = rf + float(np.clip(p["mos_pct"] / 100.0, -0.25, 0.60)) * 0.50
+        mu_fund = rf_clean + float(np.clip(p["mos_pct"] / 100.0, -0.25, 0.60)) * 0.50
         mu_blended.append(0.55 * mu_mom + 0.45 * mu_fund)
-    mu_blended = np.array(mu_blended)
+    mu_blended = np.array(mu_blended, dtype=float)
 
-    # 历史协方差矩阵
-    syms_tuple = tuple(p["ticker"] for p in valid_pos)
-    df_hist = fetch_portfolio_history(syms_tuple)
-    n_assets = len(valid_pos)
+    # 跨市场日期外连接 + 有限前向填充 + Ledoit-Wolf 收缩协方差（彻底防止 Bursa/US 休市日错位、列序错位与奇异矩阵）
+    ordered_syms = [p["ticker"] for p in valid_pos]
+    df_hist_raw = fetch_portfolio_history(tuple(ordered_syms))
+    df_hist = align_cross_market_prices(df_hist_raw, ordered_syms, ffill_limit=5)
+    rets = df_hist.pct_change().replace([np.inf, -np.inf], np.nan) if not df_hist.empty else pd.DataFrame()
+    cov_mat = ledoit_wolf_shrinkage_cov(rets, ordered_tickers=ordered_syms, annualize=252.0)
 
-    if not df_hist.empty and len(df_hist) >= 15:
-        rets = df_hist.pct_change().dropna()
-        cov_mat = rets.cov().values * 252.0
-    else:
-        cov_mat = np.eye(n_assets) * 0.08
+    alloc_res = solve_portfolio_allocations(cov_mat, mu_blended, rf_clean)
 
-    alloc_res = solve_portfolio_allocations(cov_mat, mu_blended, rf)
-
-    is_conservative = (risk_appetite == "conservative")
+    is_conservative = (str(risk_appetite or "").strip().lower() == "conservative")
     if is_conservative:
         # 保守型：85% 权益资产按桥水风险平价 (ERC) 配置，保留 15% 现金防御垫
         cash_tgt_pct = 0.15
@@ -5753,70 +5925,84 @@ def run_personal_portfolio_optimizer(holdings_list: list[dict], available_cash: 
     target_weights = rel_target_w * equity_budget_pct
 
     # 组合在险价值 (VaR 95% 1-day) & 🌟 P0.3 修复：真实当前组合预期年化收益率 curr_exp_ret
-    curr_w_norm = np.array(current_weights) / max(sum(current_weights), 1e-4)
-    curr_port_vol = float(np.sqrt(np.dot(curr_w_norm.T, np.dot(cov_mat, curr_w_norm))))
+    curr_w_sum = float(sum(current_weights))
+    curr_w_norm = (
+        np.array(current_weights, dtype=float) / curr_w_sum
+        if curr_w_sum > 1e-8
+        else np.ones(len(valid_pos), dtype=float) / float(len(valid_pos))
+    )
+    curr_port_vol = float(np.sqrt(max(float(np.dot(curr_w_norm.T, np.dot(cov_mat, curr_w_norm))), 1e-8)))
     curr_exp_ret = float(np.dot(curr_w_norm, mu_blended))
     port_var_95_daily = 1.645 * (curr_port_vol / np.sqrt(252.0)) * total_mkt_val
 
-    target_port_vol = float(np.sqrt(np.dot(rel_target_w.T, np.dot(cov_mat, rel_target_w))))
+    target_port_vol = float(np.sqrt(max(float(np.dot(rel_target_w.T, np.dot(cov_mat, rel_target_w))), 1e-8)))
     target_exp_ret = float(np.dot(rel_target_w, mu_blended))
 
-    # 生成持仓再平衡明细表 (含马股 1 Lot = 100 股向下取整与汇率换算)
+    # 生成持仓再平衡明细表 (含马股 1 Lot = 100 股向下取整与美股碎股/整股兼容)
     rebalance_rows = []
     tot_rebalance_capital = 0.0
     for idx, p in enumerate(valid_pos):
         tgt_w = float(target_weights[idx])
         tgt_val_base = total_equity * tgt_w
-        px_b = max(p["price"], 0.001)
-        native_px = max(p["native_price"], 0.001)
-        curr_sh = p["shares"]
+        px_b = max(p["price"], 1e-4)
+        native_px = max(p["native_price"], 1e-4)
+        curr_sh = float(p["shares"])
+        is_fractional_us = (not p["is_malaysia"]) and (abs(curr_sh - round(curr_sh)) > 1e-6)
 
         if p["is_malaysia"]:
-            tgt_val_native = tgt_val_base if currency == "MYR" else (tgt_val_base * usd_myr_rate)
-            tgt_sh = int(np.floor(tgt_val_native / (native_px * 100.0))) * 100
+            tgt_val_native = tgt_val_base if base_ccy == "MYR" else (tgt_val_base * fx_clean)
+            tgt_sh = float(int(np.floor(tgt_val_native / (native_px * 100.0))) * 100)
             lot_note = "🇲🇾 1 Lot = 100 股 (Bursa 整手)" if lang_key == "zh" else "🇲🇾 1 Lot = 100 shs (Bursa Board Lot)"
         else:
-            tgt_val_native = tgt_val_base if currency == "USD" else (tgt_val_base / usd_myr_rate)
-            tgt_sh = int(np.floor(tgt_val_native / native_px))
-            lot_note = "🇺🇸 整数股 (Whole Shares)" if lang_key == "zh" else "🇺🇸 Whole Shares"
+            tgt_val_native = tgt_val_base if base_ccy == "USD" else (tgt_val_base / fx_clean)
+            if is_fractional_us:
+                tgt_sh = round(tgt_val_native / native_px, 4)
+                lot_note = "🇺🇸 支持碎股 (Fractional Shares)" if lang_key == "zh" else "🇺🇸 Fractional Shares Supported"
+            else:
+                tgt_sh = float(int(np.floor(tgt_val_native / native_px)))
+                lot_note = "🇺🇸 整数股 (Whole Shares)" if lang_key == "zh" else "🇺🇸 Whole Shares"
 
         delta_sh = tgt_sh - curr_sh
         cap_change_base = -delta_sh * px_b
         cap_change_native = -delta_sh * native_px
         tot_rebalance_capital += cap_change_base
 
-        if delta_sh > 0:
-            action_badge = f"🟢 加仓 Buy (+{delta_sh:,} 股)" if lang_key == "zh" else f"🟢 Buy (+{delta_sh:,} shs)"
-        elif delta_sh < 0:
-            action_badge = f"🟠 减仓 Trim ({delta_sh:,} 股)" if lang_key == "zh" else f"🟠 Trim ({delta_sh:,} shs)"
+        delta_str = format_signed_shares(delta_sh, is_malaysia=p["is_malaysia"])
+        if delta_sh > 1e-6:
+            action_badge = f"🟢 加仓 Buy ({delta_str} 股)" if lang_key == "zh" else f"🟢 Buy ({delta_str} shs)"
+        elif delta_sh < -1e-6:
+            action_badge = f"🟠 减仓 Trim ({delta_str} 股)" if lang_key == "zh" else f"🟠 Trim ({delta_str} shs)"
         else:
             action_badge = "⚖️ 保持 Hold" if lang_key == "zh" else "⚖️ Hold"
 
         curr_pos_val_base = curr_sh * px_b
-        cash_impact_str = f"{currency} {cap_change_base:+,.2f}"
-        if p["native_curr"] != currency:
+        cash_impact_str = f"{base_ccy} {cap_change_base:+,.2f}"
+        if p["native_curr"] != base_ccy:
             cash_impact_str += f" (≈ {p['native_curr']} {cap_change_native:+,.2f})"
 
         rebalance_rows.append({
             "Ticker": p["ticker"],
             "Native Price": f"{p['native_curr']} {native_px:.2f}",
-            "Current Shares": f"{curr_sh:,}",
-            "Current Value": f"{currency} {curr_pos_val_base:,.2f}",
+            "Current Shares": format_shares(curr_sh, is_malaysia=p["is_malaysia"]),
+            "Current Value": f"{base_ccy} {curr_pos_val_base:,.2f}",
             "Target Weight": f"{tgt_w * 100.0:.1f}%",
-            "Target Shares": f"{tgt_sh:,}",
-            "Delta Shares": f"{delta_sh:+d}",
+            "Target Shares": format_shares(tgt_sh, is_malaysia=p["is_malaysia"]),
+            "Delta Shares": delta_str,
             "Action Instruction": action_badge,
             "Lot Constraint": lot_note,
             "Estimated Cash Impact": cash_impact_str,
             "raw_curr_val": curr_pos_val_base,
-            "raw_tgt_val": tgt_sh * px_b
+            "raw_tgt_val": tgt_sh * px_b,
         })
 
     return {
+        "cash_only_mode": False,
+        "warnings": warnings_list,
+        "failed_tickers": failed_tickers,
         "diagnostics": {
             "total_equity": total_equity,
             "total_mkt_val": total_mkt_val,
-            "available_cash": available_cash,
+            "available_cash": cash_clean,
             "unrealized_pnl": unrealized_pnl,
             "unrealized_pnl_pct": unrealized_pnl_pct,
             "portfolio_beta": port_beta,
@@ -5826,18 +6012,18 @@ def run_personal_portfolio_optimizer(holdings_list: list[dict], available_cash: 
             "curr_ret": curr_exp_ret * 100.0,
             "target_vol": target_port_vol * 100.0,
             "target_ret": target_exp_ret * 100.0,
-            "target_sharpe": (target_exp_ret - rf) / max(target_port_vol, 1e-4)
+            "target_sharpe": (target_exp_ret - rf_clean) / max(target_port_vol, 1e-4),
         },
         "rebalance_df": pd.DataFrame(rebalance_rows).drop(columns=["raw_curr_val", "raw_tgt_val"]),
         "plot_data": {
             "tickers": [r["Ticker"] for r in rebalance_rows],
             "curr_vals": [r["raw_curr_val"] for r in rebalance_rows],
-            "tgt_vals": [r["raw_tgt_val"] for r in rebalance_rows]
+            "tgt_vals": [r["raw_tgt_val"] for r in rebalance_rows],
         },
         "valid_pos": valid_pos,
-        "currency": currency,
-        "usd_myr_rate": usd_myr_rate,
-        "target_cash_reserve": total_equity * cash_tgt_pct
+        "currency": base_ccy,
+        "usd_myr_rate": fx_clean,
+        "target_cash_reserve": total_equity * cash_tgt_pct,
     }
 
 
@@ -7221,10 +7407,12 @@ def main():
                 "📈 [6] Efficient Frontier (有效前沿)" if lang_key == "zh" else "📈 [6] Efficient Frontier",
                 "📉 [7] Options Chain & BS (期权沙盘)" if lang_key == "zh" else "📉 [7] Options Chain & BS",
                 "🤖 [8] TradingAgents IC & Options Desk (多智能体投委会) ⭐" if lang_key == "zh" else "🤖 [8] TradingAgents IC & Options Desk ⭐",
-                "💼 [9] My Portfolio & Cash Strategist (实盘持仓与空仓选股顾问) 🔥" if lang_key == "zh" else "💼 [9] My Portfolio & Cash Strategist 🔥"
+                "💼 [9] My Portfolio & Cash Strategist (实盘持仓与空仓选股顾问) 🔥" if lang_key == "zh" else "💼 [9] My Portfolio & Cash Strategist 🔥",
+                "📊 [10] Portfolio Lab & Macro Regime (组合实验室与宏观风控) ⚛️" if lang_key == "zh" else "📊 [10] Portfolio Lab & Macro Regime ⚛️",
+                "🔌 [11] Data Source & Moomoo API (双源只读接入)" if lang_key == "zh" else "🔌 [11] Data Source & Moomoo API",
             ]
 
-            tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs(tabs_names)
+            tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab10, tab11 = st.tabs(tabs_names)
 
             # ==========================================
             # TAB 1: 估值面板
@@ -8158,6 +8346,9 @@ def main():
                 except Exception as e:
                     st.error(f"Option chain error: {e}")
 
+                # Phase 4 In-Place Upgrade: Live V1 Vol Surface + Q5/QAOA/QAE Lab + Hotpath Profiler
+                render_phase4_options_and_quantum_section(engine=engine, lang_key=lang_key)
+
 
             # ==================================================================
             # 🌟 TAB 8: TradingAgents 多智能体投委会辩论与期权协同作战室 (V13.0 宗师满血版)
@@ -8688,191 +8879,16 @@ def main():
                 st.markdown("<div style='height: 12px;'></div>", unsafe_allow_html=True)
 
                 # --------------------------------------------------------------
-                # 🌟 STAGE 6: Google Gemini API 首席投委会双向闭环推演 (原生专属模块 - 云端会话安全隔离 + 官方 Gemini 2.5 模型)
+                # 🌟 STAGE 6: Phase 2 TradingAgents 4-Agent 防幻觉引用溯源投研大脑 (In-Place Upgrade)
                 # --------------------------------------------------------------
-                st.markdown(
-                    "#### ✨ 第六阶段：Google Gemini 2.5 首席投委会双向闭环推演与期权实战书 (Powered by Official Gemini API)"
-                    if lang_key == "zh" else
-                    "#### ✨ Stage 6: Google Gemini 2.5 Bidirectional Closed-Loop Investment Committee"
+                render_phase2_grounded_committee_panel(
+                    engine=engine,
+                    pipe=pipe,
+                    user_cash=float(user_cash),
+                    user_shares=int(user_shares),
+                    lang_key=lang_key,
+                    draw_payoff_fn=draw_option_payoff_diagram,
                 )
-                with st.container(border=True):
-                    cloud_shared = is_cloud_shared_environment()
-                    st.caption(
-                        "💡 **专属原生 Gemini 2.5 双向闭环引擎（已通过安全审计）**：自动将上方算出的 **100% 真实 DCF/三表估值、Beneish M-Score 财务侦测、GARCH(1,1) 动态波动率、同业多空配对、MDD/VaR/CVaR 尾部风险、半凯利仓位、以及最新 8 条实时财经新闻** 注入 Google Gemini。API Key 默认采用 `st.session_state` 浏览器会话内存级隔离，彻底杜绝公网跨用户泄露！"
-                        if lang_key == "zh" else
-                        "💡 **Native Gemini 2.5 Closed-Loop Engine (Security Audited)**: Injects 100% of your DCF/3-Statement metrics, Beneish M-Score, GARCH(1,1) Vol, Peer Comps, MDD/VaR/CVaR, Half-Kelly sizing, and live headlines into Google Gemini with session-isolated API key storage."
-                    )
-                    saved_gem_key = load_saved_gemini_key()
-                    g_col1, g_col2, g_col3, g_col4 = st.columns([1.5, 1.05, 0.8, 0.75])
-                    gemini_key_in = g_col1.text_input(
-                        "🔑 Google Gemini API Key (会话隔离保护)" if lang_key == "zh" else "🔑 Google Gemini API Key (Session Isolated)",
-                        value=saved_gem_key,
-                        type="password",
-                        placeholder="AIzaSy..."
-                    )
-                    # 🚨 安全与可用性修复 #2：全部采用 Google 官方活跃旗舰与高速模型 ID，自动过滤/映射退役型号
-                    gemini_model_in = g_col2.selectbox(
-                        "🤖 选择官方 Gemini 模型 (Official Model)" if lang_key == "zh" else "🤖 Select Official Gemini Model",
-                        options=[
-                            "gemini-2.5-flash",
-                            "gemini-3.5-flash-lite",
-                            "gemini-3.8-flash",
-                            "gemini-2.5-pro",
-                            "gemini-3.1-flash-lite"
-                        ],
-                        index=0
-                    )
-                    remember_key = g_col3.checkbox(
-                        "💾 本机磁盘记住 Key" if lang_key == "zh" else "💾 Save to Local Disk",
-                        value=(not cloud_shared),
-                        disabled=cloud_shared,
-                        help=(
-                            ("公网云端环境已自动禁用服务器磁盘写入，仅保存在您当前浏览器的私有 Session 会话中，关掉网页即销毁。" if cloud_shared else "仅在您个人单机电脑运行且勾选时，才会写入本机 ~/.tradingagents/gemini_config.json")
-                            if lang_key == "zh" else
-                            ("Disabled on public cloud to prevent cross-user leakage; stored only in your browser session." if cloud_shared else "Saves API Key to local ~/.tradingagents/gemini_config.json on single-user machines.")
-                        )
-                    )
-                    auto_debate = g_col4.checkbox(
-                        "⚡ 自动与模型辩论" if lang_key == "zh" else "⚡ Auto-Debate",
-                        value=bool(saved_gem_key)
-                    )
-
-                    run_gem_now = st.button("✨ 立即让【量化模型】与【Google Gemini 2.5】展开深度辩论 & 双向修正战术策略" if lang_key == "zh" else "✨ Run Deep Debate & Tactical Synthesis with Google Gemini", use_container_width=True)
-                    report_cache_key = f"gemini_report_{engine.ticker}_{gemini_model_in}_{user_shares}_{lang_key}"
-
-                    if run_gem_now or (auto_debate and gemini_key_in.strip() and report_cache_key not in st.session_state):
-                        if not gemini_key_in.strip():
-                            st.warning("⚠️ 请先在上方输入框填入您的 Google Gemini API Key（以 `AIza` 开头），或配置在环境变量 `GEMINI_API_KEY` 中。" if lang_key == "zh" else "⚠️ Please enter your Google Gemini API Key (starts with 'AIza') or set GEMINI_API_KEY.")
-                        else:
-                            save_gemini_key_local(gemini_key_in, allow_disk=remember_key)
-                            with st.spinner(f"正在让您的量化数学引擎与 Google 官方 {gemini_model_in} 进行多轮交锋与双向闭环推演..." if lang_key == "zh" else f"Executing multi-round debate with Google {gemini_model_in}..."):
-                                try:
-                                    gem_report = invoke_gemini_committee(
-                                        gemini_key_in, gemini_model_in, engine, pipe, user_cash, user_shares, lang_key
-                                    )
-                                    st.session_state[report_cache_key] = gem_report
-                                except Exception as gem_exc:
-                                    st.error(f"Gemini API 调用失败: {gem_exc}" if lang_key == "zh" else f"Gemini API Error: {gem_exc}")
-
-                    if report_cache_key in st.session_state:
-                        clean_gem_md, gem_verdict = parse_gemini_verdict(st.session_state[report_cache_key], pipe, lang_key=lang_key)
-                        st.markdown("---")
-
-                        is_overridden = (
-                            str(gem_verdict["gemini_rating"]).lower() != pipe["final_rating"].lower()
-                            or str(gem_verdict["gemini_opt_strat_key"]).lower() != pipe["opt_strat_key"].lower()
-                        )
-                        badge_bg = "linear-gradient(135deg,#f59e0b,#d97706)" if is_overridden else "linear-gradient(135deg,#10b981,#059669)"
-                        status_txt = ("⚡ GEMINI 已修正量化初判 (OVERRIDDEN)" if is_overridden else "✅ GEMINI 确认量化初判 (CONFIRMED)") if lang_key == "zh" else ("⚡ GEMINI OVERRIDDEN" if is_overridden else "✅ GEMINI CONFIRMED")
-
-                        hub_title = f"🔄 【双向闭环裁决中心】本地量化模型初判 ↔ Google Gemini ({gemini_model_in}) 终判对比" if lang_key == "zh" else f"🔄 [Closed-Loop Hub] Quant Baseline ↔ Google Gemini ({gemini_model_in}) Arbitration"
-                        quant_lbl = "📊 量化模型初判评级 (Half-Kelly)：" if lang_key == "zh" else "📊 Quant Model Baseline (Half-Kelly):"
-                        quant_sub = f"{pipe['final_rating'].upper()} ({pipe['trader_action']} | 仓位 {pipe['alloc_pct']:.1f}%)" if lang_key == "zh" else f"{pipe['final_rating'].upper()} ({pipe['trader_action']} | Alloc {pipe['alloc_pct']:.1f}%)"
-                        gem_lbl = "✨ Gemini 辩论终判评级：" if lang_key == "zh" else "✨ Gemini Arbitration Rating:"
-                        gem_sub = f"{str(gem_verdict['gemini_rating']).upper()} ({gem_verdict['gemini_action']} | 建议仓位 {gem_verdict['gemini_alloc_pct']}%)" if lang_key == "zh" else f"{str(gem_verdict['gemini_rating']).upper()} ({gem_verdict['gemini_action']} | Target Alloc {gem_verdict['gemini_alloc_pct']}%)"
-                        gem_deriv_lbl = "🎯 Gemini 钦定衍生品/等效结构：" if lang_key == "zh" else "🎯 Gemini Tactical Structure:"
-                        sum_lbl = "💬 <b>投委会主席裁决摘要：</b>" if lang_key == "zh" else "💬 <b>CIO Executive Summary:</b>"
-
-                        st.markdown(
-                            f"""
-                            <div style="background:linear-gradient(135deg,rgba(15,23,42,0.95),rgba(30,41,59,0.9));border:1.5px solid #38bdf8;border-radius:12px;padding:18px;margin-bottom:14px;">
-                                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
-                                    <div style="color:#38bdf8;font-weight:800;font-size:16px;">
-                                        {hub_title}
-                                    </div>
-                                    <span style="background:{badge_bg};color:#fff;padding:4px 12px;border-radius:999px;font-size:12px;font-weight:800;">
-                                        {status_txt}
-                                    </span>
-                                </div>
-                                <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;font-size:13.5px;color:#e2e8f0;">
-                                    <div style="background:rgba(255,255,255,0.04);padding:10px 12px;border-radius:8px;">
-                                        <span style="color:#94a3b8;">{quant_lbl}</span><br>
-                                        <b>{quant_sub}</b>
-                                    </div>
-                                    <div style="background:rgba(56,189,248,0.1);padding:10px 12px;border-radius:8px;border:1px solid rgba(56,189,248,0.3);">
-                                        <span style="color:#38bdf8;">{gem_lbl}</span><br>
-                                        <b>{gem_sub}</b>
-                                    </div>
-                                    <div style="background:rgba(16,185,129,0.1);padding:10px 12px;border-radius:8px;border:1px solid rgba(16,185,129,0.3);">
-                                        <span style="color:#10b981;">{gem_deriv_lbl}</span><br>
-                                        <b>{str(gem_verdict['gemini_opt_strat_key']).upper().replace('_', ' ')}</b>
-                                    </div>
-                                </div>
-                                <div style="margin-top:10px;font-size:13px;color:#cbd5e1;border-top:1px solid rgba(255,255,255,0.08);padding-top:8px;">
-                                    {sum_lbl} {gem_verdict['override_summary']}
-                                </div>
-                            </div>
-                            """,
-                            unsafe_allow_html=True
-                        )
-
-                        valid_strat_keys = {"cash_secured_put", "bull_call_spread", "covered_call", "iron_condor", "collar", "bear_put_spread", "protective_put", "straddle"}
-                        gem_strat_k = str(gem_verdict.get("gemini_opt_strat_key") or "").strip().lower()
-                        if gem_strat_k in valid_strat_keys and gem_strat_k != pipe["opt_strat_key"]:
-                            st.markdown(f"**📈 Gemini 辩论修正后的策略盈亏仿真 (`{gem_strat_k.upper()}`)**" if lang_key == "zh" else f"**📈 Gemini Arbitration Payoff Simulation (`{gem_strat_k.upper()}`)**")
-                            fig_gem_payoff, gem_mp, gem_ml, gem_opt_stats = draw_option_payoff_diagram(
-                                engine, gem_strat_k, opt_info["T_years"], opt_info["atm_iv"], lang_key, pipe["opt_legs_meta"], return_stats=True
-                            )
-                            g_be_list = gem_opt_stats.get("breakevens", [])
-                            g_be_str = " / ".join([f"{engine.currency}{b:.2f}" for b in g_be_list]) if g_be_list else "N/A"
-                            gc1, gc2, gc3, gc4 = st.columns(4)
-                            gc1.metric("🎯 修正策略到期胜率 (PoP %)" if lang_key == "zh" else "🎯 Target PoP %", f"{gem_opt_stats.get('pop_pct', 0.0):.1f}%")
-                            gc2.metric("⚖️ 修正策略盈亏平衡点" if lang_key == "zh" else "⚖️ Target Breakevens", g_be_str)
-                            gc3.metric("🚀 单张最大潜在盈利" if lang_key == "zh" else "🚀 Max Potential Profit", f"{engine.currency} {gem_mp:,.0f}")
-                            gc4.metric("🛡️ 单张最大潜在亏损" if lang_key == "zh" else "🛡️ Max Potential Loss", f"{engine.currency} {gem_ml:,.0f}")
-                            st.plotly_chart(fig_gem_payoff, use_container_width=True)
-
-                        st.markdown(clean_gem_md)
-
-                        if lang_key == "zh":
-                            export_md = (
-                                f"# {engine.name} ({engine.ticker}) — V14.0 量化宗师估值与 Google Gemini 多智能体作战书\n"
-                                f"- **生成日期**: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}\n"
-                                f"- **当前现价**: {engine.currency} {engine.price:.2f} | **内在公允价 ({engine.model_name})**: {engine.currency} {engine.fair_val:.2f} (MoS: {pipe['mos_pct']:+.1f}%)\n"
-                                f"- **三表动态 DCF**: {engine.currency} {(engine.val_3stmt_dcf or 0):.2f} | **同业 P/E 隐含价**: {engine.currency} {(engine.val_pe or 0):.2f} | **WACC**: {engine.wacc*100:.2f}%\n"
-                                f"- **Beneish M-Score**: `{beneish.get('m_score', -2.5):.2f}` ({beneish.get('status', 'CLEAN')}) | **GARCH(1,1) 动态波动率**: `{tech.get('garch_vol', tech['hv30'])*100:.1f}%`\n"
-                                f"- **尾部风险**: 1Y MDD `{tech.get('mdd_pct', 0.0):.1f}%` | 95% VaR `{tech.get('var_95_pct', 0.0):.2f}%` | 95% CVaR `{tech.get('cvar_95_pct', 0.0):.2f}%`\n"
-                                f"- **量化初判**: {pipe['final_rating']} (Half-Kelly `{pipe['alloc_pct']:.1f}%` | {pipe['opt_strategy_name']} PoP `{ta_opt_stats.get('pop_pct', 0.0):.1f}%`) | **Gemini 终判**: {gem_verdict['gemini_rating']} ({gem_verdict['gemini_opt_strat_key']})\n\n"
-                                f"---\n\n{clean_gem_md}\n"
-                            )
-                        else:
-                            export_md = (
-                                f"# {engine.name} ({engine.ticker}) — V14.0 Quant Grandmaster Valuation & Google Gemini Playbook\n"
-                                f"- **Date**: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}\n"
-                                f"- **Market Price**: {engine.currency} {engine.price:.2f} | **Fair Value ({engine.model_name})**: {engine.currency} {engine.fair_val:.2f} (MoS: {pipe['mos_pct']:+.1f}%)\n"
-                                f"- **3-Stmt NWC DCF**: {engine.currency} {(engine.val_3stmt_dcf or 0):.2f} | **Peer P/E Price**: {engine.currency} {(engine.val_pe or 0):.2f} | **WACC**: {engine.wacc*100:.2f}%\n"
-                                f"- **Beneish M-Score**: `{beneish.get('m_score', -2.5):.2f}` ({beneish.get('status', 'CLEAN')}) | **GARCH(1,1) Vol**: `{tech.get('garch_vol', tech['hv30'])*100:.1f}%`\n"
-                                f"- **Tail Risk**: 1Y MDD `{tech.get('mdd_pct', 0.0):.1f}%` | 95% VaR `{tech.get('var_95_pct', 0.0):.2f}%` | 95% CVaR `{tech.get('cvar_95_pct', 0.0):.2f}%`\n"
-                                f"- **Quant Rating**: {pipe['final_rating']} (Half-Kelly `{pipe['alloc_pct']:.1f}%` | {pipe['opt_strategy_name']} PoP `{ta_opt_stats.get('pop_pct', 0.0):.1f}%`) | **Gemini Verdict**: {gem_verdict['gemini_rating']} ({gem_verdict['gemini_opt_strat_key']})\n\n"
-                                f"---\n\n{clean_gem_md}\n"
-                            )
-                        st.download_button(
-                            label="📥 一键下载完整【V14.0 量化估值 + Gemini 辩论 + 实战作战书】(.md)" if lang_key == "zh" else "📥 Download Full Quant Valuation & Gemini Playbook (.md)",
-                            data=export_md.encode("utf-8"),
-                            file_name=f"{engine.ticker}_V14_Quant_Gemini_Playbook_{datetime.datetime.now().strftime('%Y%m%d')}.md",
-                            mime="text/markdown",
-                            use_container_width=True
-                        )
-
-
-                # 保留给其他人的可选外部接口 (OpenAI / DeepSeek / OpenRouter)
-                with st.expander("🔌 【其他人可选】接入其他第三方兼容接口 (OpenAI / DeepSeek / OpenRouter)" if lang_key == "zh" else "🔌 [Optional] Connect Third-Party API (OpenAI / DeepSeek / OpenRouter)", expanded=False):
-                    st.caption("如果您或团队其他成员需要使用 OpenAI / DeepSeek 等其他模型接口，可在此处单独调用：" if lang_key == "zh" else "Call OpenAI / DeepSeek / OpenRouter models for independent third-party debate:")
-                    llm_c1, llm_c2, llm_c3 = st.columns(3)
-                    api_key_in = llm_c1.text_input("Other API Key", type="password", placeholder="sk-...")
-                    base_url_in = llm_c2.text_input("API Base URL", value="https://api.openai.com/v1")
-                    model_in = llm_c3.text_input("Model Name", value="gpt-4o-mini")
-                    if st.button("🚀 使用第三方接口生成辩论" if lang_key == "zh" else "🚀 Run Third-Party LLM Debate"):
-                        if not api_key_in.strip():
-                            st.warning("⚠️ 请先输入有效的 API Key。" if lang_key == "zh" else "⚠️ Please provide a valid API Key.")
-                        else:
-                            with st.spinner("第三方大模型正在推演..." if lang_key == "zh" else "Third-party LLM synthesizing..."):
-                                try:
-                                    llm_output = invoke_live_llm_committee(api_key_in, base_url_in, model_in, engine, pipe, user_cash, user_shares, lang_key)
-                                    clean_other_md, _ = parse_gemini_verdict(llm_output, pipe, lang_key=lang_key)
-                                    st.markdown(clean_other_md)
-                                except Exception as exc:
-                                    st.error(f"API 调用失败: {exc}" if lang_key == "zh" else f"Third-Party API Error: {exc}")
 
             # ==================================================================
             # 🌟 TAB 9: 实盘持仓管理与 100% 空仓自动化选股配置顾问 (V14.0 Grandmaster)
@@ -9184,23 +9200,34 @@ def main():
                                 except Exception as j_err:
                                     st.warning(f"JSON 格式解析错误: {j_err}" if lang_key == "zh" else f"Invalid JSON format: {j_err}")
 
-                    st.markdown("📝 **在下方表格中编辑您的当前真实股票持仓（支持自由增删行）：**" if lang_key == "zh" else "📝 **Edit your current stock holdings below:**")
+                    st.markdown("📝 **在下方表格中编辑您的当前真实股票持仓（支持美股碎股如 `0.5`、马股 4 位代码如 `5264` 或 `5264.KL`，以及自由增删行）：**" if lang_key == "zh" else "📝 **Edit your current stock holdings below (supports US fractional shares like `0.5`, Bursa 4-digit codes like `5264`/`5264.KL`, and dynamic rows):**")
+                    default_df_init = pd.DataFrame(default_holdings)
+                    if not default_df_init.empty and "Shares" in default_df_init.columns:
+                        default_df_init["Shares"] = pd.to_numeric(default_df_init["Shares"], errors="coerce").astype(float)
+                    if not default_df_init.empty and "Avg_Cost" in default_df_init.columns:
+                        default_df_init["Avg_Cost"] = pd.to_numeric(default_df_init["Avg_Cost"], errors="coerce").astype(float)
                     if hasattr(st, "data_editor"):
-                        edited_holdings_df = st.data_editor(
-                            pd.DataFrame(default_holdings),
-                            num_rows="dynamic",
-                            use_container_width=True,
-                            key=f"data_editor_holdings_{engine.ticker}"
-                        )
+                        editor_kwargs = {
+                            "num_rows": "dynamic",
+                            "use_container_width": True,
+                            "key": f"data_editor_holdings_{engine.ticker}",
+                        }
+                        if hasattr(st, "column_config"):
+                            editor_kwargs["column_config"] = {
+                                "Ticker": st.column_config.TextColumn("Ticker"),
+                                "Shares": st.column_config.NumberColumn("Shares", min_value=0.0, step=0.01),
+                                "Avg_Cost": st.column_config.NumberColumn("Avg_Cost", min_value=0.0, step=0.01),
+                            }
+                        edited_holdings_df = st.data_editor(default_df_init, **editor_kwargs)
                     else:
-                        edited_holdings_df = pd.DataFrame(default_holdings)
+                        edited_holdings_df = default_df_init
                         st.dataframe(edited_holdings_df, use_container_width=True)
 
                     c_reb1, c_reb2 = st.columns([1.2, 1.8])
                     with c_reb1:
                         rebal_cash_in = st.number_input(
                             f"账户可用闲置现金 (Available Cash in {base_curr_code})" if lang_key == "zh" else f"Available Cash ({base_curr_code})",
-                            value=25000.0, step=5000.0, key=f"rebal_cash_{engine.ticker}"
+                            min_value=0.0, value=25000.0, step=5000.0, key=f"rebal_cash_{engine.ticker}"
                         )
                     with c_reb2:
                         rebal_risk_sel = st.radio(
@@ -9218,16 +9245,41 @@ def main():
 
                     if st.button("⚖️ 执行 Black-Litterman 诊断与组合再平衡 (Run Rebalance Engine)" if lang_key == "zh" else "⚖️ Run Black-Litterman Rebalance Engine", key=f"btn_rebal_exec_{engine.ticker}"):
                         with st.spinner("正在检索各标的实时行情、协方差矩阵与推演 Black-Litterman 调仓方案..." if lang_key == "zh" else "Retrieving market data, covariance, and computing BL rebalancing..."):
-                            holdings_dict_list = edited_holdings_df.to_dict(orient="records")
-                            st.session_state[f"persisted_holdings_{engine.ticker}"] = holdings_dict_list
+                            holdings_dict_list = edited_holdings_df.to_dict(orient="records") if isinstance(edited_holdings_df, pd.DataFrame) else []
+                            safe_persist, _ = sanitize_holdings_rows(holdings_dict_list)
+                            if safe_persist:
+                                st.session_state[f"persisted_holdings_{engine.ticker}"] = [
+                                    {"Ticker": r["ticker"], "Shares": r["shares"], "Avg_Cost": r["avg_cost"]}
+                                    for r in safe_persist
+                                ]
                             diag_res = run_personal_portfolio_optimizer(
-                                holdings_dict_list, available_cash=rebal_cash_in, risk_appetite=rebal_appetite,
-                                currency=base_curr_code, rf=engine.rf, usd_myr_rate=fx_rate_in, lang_key=lang_key
+                                holdings_dict_list,
+                                available_cash=sanitize_cash(rebal_cash_in, 0.0),
+                                risk_appetite=rebal_appetite,
+                                currency=base_curr_code,
+                                rf=engine.rf,
+                                usd_myr_rate=sanitize_fx_rate(fx_rate_in, 4.45),
+                                lang_key=lang_key
                             )
                             st.session_state[f"last_rebal_res_{engine.ticker}"] = diag_res
+                            if isinstance(diag_res, dict) and "diagnostics" in diag_res and "error" not in diag_res:
+                                d_snap = diag_res["diagnostics"]
+                                st.session_state["last_b0_portfolio_diag"] = {
+                                    "currency": base_curr_code,
+                                    "total_equity": d_snap.get("total_equity"),
+                                    "curr_exp_ret": d_snap.get("curr_exp_ret"),
+                                    "target_ret": d_snap.get("target_ret"),
+                                    "target_vol": d_snap.get("target_vol"),
+                                }
 
                     diag_res = st.session_state.get(f"last_rebal_res_{engine.ticker}")
-                    if diag_res and "error" not in diag_res:
+                    if diag_res and "error" in diag_res:
+                        st.error(diag_res["error"])
+                    elif diag_res and "error" not in diag_res:
+                        for w_msg in diag_res.get("warnings", []):
+                            st.warning(w_msg)
+                        if diag_res.get("notice"):
+                            st.info(diag_res["notice"])
                         d = diag_res["diagnostics"]
                         st.markdown("---")
                         st.markdown("#### 📊 现有组合健康诊断与风险指标 (Portfolio Health Diagnostics)" if lang_key == "zh" else "#### 📊 Portfolio Health Diagnostics & Risk KPIs")
@@ -9241,72 +9293,74 @@ def main():
                         vol_sub = f"预期年化波动: {d['target_vol']:.1f}%" if lang_key == "zh" else f"Target Vol: {d['target_vol']:.1f}%"
                         d5.metric("再平衡目标夏普 (Target Sharpe)" if lang_key == "zh" else "Target Sharpe Ratio", f"{d['target_sharpe']:.2f}", vol_sub, delta_color="normal")
 
-                        st.markdown("---")
-                        st.markdown(
-                            "#### ⚖️ Black-Litterman 目标持仓与整手调仓执行明细 (Rebalancing Deltas)"
-                            if lang_key == "zh" else
-                            "#### ⚖️ Black-Litterman Rebalancing Execution Deltas"
-                        )
-                        st.caption(
-                            "💡 **调仓规则**：已深度融入马股（Bursa Malaysia）**1 Lot = 100 股标准手向下取整**，严格保护散户免受碎股惩罚；美股按整股给出买卖指令。"
-                            if lang_key == "zh" else
-                            "💡 **Rule**: Bursa Malaysia (.KL) trades in 100-share standard board lots; US equities trade in whole integer shares."
-                        )
-                        st.dataframe(diag_res["rebalance_df"], use_container_width=True)
+                        if not diag_res.get("cash_only_mode") and not diag_res["rebalance_df"].empty:
+                            st.markdown("---")
+                            st.markdown(
+                                "#### ⚖️ Black-Litterman 目标持仓与整手调仓执行明细 (Rebalancing Deltas)"
+                                if lang_key == "zh" else
+                                "#### ⚖️ Black-Litterman Rebalancing Execution Deltas"
+                            )
+                            st.caption(
+                                "💡 **调仓规则**：已深度融入马股（Bursa Malaysia）**1 Lot = 100 股标准手向下取整**，严格保护散户免受碎股惩罚；美股支持整股与碎股精确调仓。"
+                                if lang_key == "zh" else
+                                "💡 **Rule**: Bursa Malaysia (.KL) trades in 100-share standard board lots; US equities support whole and fractional share rebalancing."
+                            )
+                            st.dataframe(diag_res["rebalance_df"], use_container_width=True)
 
                         # 双柱图对比与风险迁移散点图
-                        c_plot1, c_plot2 = st.columns(2)
-                        with c_plot1:
-                            fig_bar = go.Figure()
-                            pdata = diag_res["plot_data"]
-                            fig_bar.add_trace(go.Bar(
-                                x=pdata["tickers"], y=pdata["curr_vals"],
-                                name="当前市值 (Current Market Value)" if lang_key == "zh" else "Current Value",
-                                marker_color="#38bdf8"
-                            ))
-                            fig_bar.add_trace(go.Bar(
-                                x=pdata["tickers"], y=pdata["tgt_vals"],
-                                name="目标市值 (Target Rebalanced Value)" if lang_key == "zh" else "Target Value",
-                                marker_color="#10b981"
-                            ))
-                            fig_bar.update_layout(
-                                barmode='group',
-                                title=dict(text="📊 各标的当前市值 vs 目标再平衡市值 (Current vs Target Value)" if lang_key == "zh" else "📊 Current vs Target Rebalanced Value", font=dict(color='#ffffff', size=13)),
-                                paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)',
-                                font=dict(color='#94a3b8'), height=320, margin=dict(l=10, r=10, t=40, b=10),
-                                legend=dict(yanchor="top", y=0.98, xanchor="right", x=0.98)
-                            )
-                            st.plotly_chart(fig_bar, use_container_width=True)
+                        pdata = diag_res.get("plot_data", {})
+                        if pdata.get("tickers"):
+                            c_plot1, c_plot2 = st.columns(2)
+                            with c_plot1:
+                                fig_bar = go.Figure()
+                                fig_bar.add_trace(go.Bar(
+                                    x=pdata["tickers"], y=pdata["curr_vals"],
+                                    name="当前市值 (Current Market Value)" if lang_key == "zh" else "Current Value",
+                                    marker_color="#38bdf8"
+                                ))
+                                fig_bar.add_trace(go.Bar(
+                                    x=pdata["tickers"], y=pdata["tgt_vals"],
+                                    name="目标市值 (Target Rebalanced Value)" if lang_key == "zh" else "Target Value",
+                                    marker_color="#10b981"
+                                ))
+                                fig_bar.update_layout(
+                                    barmode='group',
+                                    title=dict(text="📊 各标的当前市值 vs 目标再平衡市值 (Current vs Target Value)" if lang_key == "zh" else "📊 Current vs Target Rebalanced Value", font=dict(color='#ffffff', size=13)),
+                                    paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)',
+                                    font=dict(color='#94a3b8'), height=320, margin=dict(l=10, r=10, t=40, b=10),
+                                    legend=dict(yanchor="top", y=0.98, xanchor="right", x=0.98)
+                                )
+                                st.plotly_chart(fig_bar, use_container_width=True)
 
-                        with c_plot2:
-                            fig_mig = go.Figure()
-                            txt_curr = ["当前组合 (Current)"] if lang_key == "zh" else ["Current Portfolio"]
-                            txt_tgt = ["再平衡组合 (Target)"] if lang_key == "zh" else ["Target Rebalanced Portfolio"]
-                            # 🌟 V15.0 P0.3 修复：使用真实计算的当前组合预期收益率 d['curr_ret']，彻底删除硬编码的 target_ret * 0.85
-                            curr_ret_real = float(d.get("curr_ret", d["target_ret"] * 0.85))
-                            fig_mig.add_trace(go.Scatter(
-                                x=[d["curr_vol"]], y=[curr_ret_real],
-                                mode='markers+text', marker=dict(color='#ef4444', size=14, symbol='diamond'),
-                                text=txt_curr, textposition="top center", name="Current Portfolio"
-                            ))
-                            fig_mig.add_trace(go.Scatter(
-                                x=[d["target_vol"]], y=[d["target_ret"]],
-                                mode='markers+text', marker=dict(color='#10b981', size=16, symbol='star'),
-                                text=txt_tgt, textposition="top center", name="Target Rebalanced Portfolio"
-                            ))
-                            # 绘制迁移虚线箭头
-                            fig_mig.add_trace(go.Scatter(
-                                x=[d["curr_vol"], d["target_vol"]], y=[curr_ret_real, d["target_ret"]],
-                                mode='lines', line=dict(color='#facc15', width=2, dash='dash'), name="Optimization Migration"
-                            ))
-                            fig_mig.update_layout(
-                                title=dict(text="🚀 组合风险-收益迁移图 (Risk-Return Migration)" if lang_key == "zh" else "🚀 Portfolio Risk-Return Migration", font=dict(color='#ffffff', size=13)),
-                                xaxis_title="Annualized Volatility (%)", yaxis_title="Expected Return (%)",
-                                paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)',
-                                font=dict(color='#94a3b8'), height=320, margin=dict(l=10, r=10, t=40, b=10),
-                                showlegend=False
-                            )
-                            st.plotly_chart(fig_mig, use_container_width=True)
+                            with c_plot2:
+                                fig_mig = go.Figure()
+                                txt_curr = ["当前组合 (Current)"] if lang_key == "zh" else ["Current Portfolio"]
+                                txt_tgt = ["再平衡组合 (Target)"] if lang_key == "zh" else ["Target Rebalanced Portfolio"]
+                                # 🌟 V15.0 P0.3 修复：使用真实计算的当前组合预期收益率 d['curr_ret']，彻底删除硬编码的 target_ret * 0.85
+                                curr_ret_real = float(d.get("curr_ret", d["target_ret"] * 0.85))
+                                fig_mig.add_trace(go.Scatter(
+                                    x=[d["curr_vol"]], y=[curr_ret_real],
+                                    mode='markers+text', marker=dict(color='#ef4444', size=14, symbol='diamond'),
+                                    text=txt_curr, textposition="top center", name="Current Portfolio"
+                                ))
+                                fig_mig.add_trace(go.Scatter(
+                                    x=[d["target_vol"]], y=[d["target_ret"]],
+                                    mode='markers+text', marker=dict(color='#10b981', size=16, symbol='star'),
+                                    text=txt_tgt, textposition="top center", name="Target Rebalanced Portfolio"
+                                ))
+                                # 绘制迁移虚线箭头
+                                fig_mig.add_trace(go.Scatter(
+                                    x=[d["curr_vol"], d["target_vol"]], y=[curr_ret_real, d["target_ret"]],
+                                    mode='lines', line=dict(color='#facc15', width=2, dash='dash'), name="Optimization Migration"
+                                ))
+                                fig_mig.update_layout(
+                                    title=dict(text="🚀 组合风险-收益迁移图 (Risk-Return Migration)" if lang_key == "zh" else "🚀 Portfolio Risk-Return Migration", font=dict(color='#ffffff', size=13)),
+                                    xaxis_title="Annualized Volatility (%)", yaxis_title="Expected Return (%)",
+                                    paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)',
+                                    font=dict(color='#94a3b8'), height=320, margin=dict(l=10, r=10, t=40, b=10),
+                                    showlegend=False
+                                )
+                                st.plotly_chart(fig_mig, use_container_width=True)
 
                         # 对冲方案指引
                         st.markdown("---")
@@ -9413,8 +9467,6 @@ Structure:
                                 mime="text/markdown",
                                 key=f"dl_memo_{engine.ticker}"
                             )
-                    elif diag_res and "error" in diag_res:
-                        st.error(diag_res["error"])
 
                 # ==============================================================================
                 # 🧪 V15.0 P2.3 Alpha-GPT Lite 横截面因子进化工坊 (Safe Whitelisted AST & 3-Gate Validator)
@@ -9769,6 +9821,18 @@ Structure:
 
                     elif bt_res and "error" in bt_res:
                         st.error(bt_res["error"])
+
+            # ==========================================
+            # TAB 10: Phase 1 Portfolio Lab & Macro Regime (4-Layer Pipeline + Q1 QUBO Arena)
+            # ==========================================
+            with tab10:
+                render_portfolio_lab_tab(lang_key=lang_key)
+
+            # ==========================================
+            # TAB 11: Module D1 Data Source & Moomoo API (Open-Source Safe BYOK Read-Only Hub)
+            # ==========================================
+            with tab11:
+                render_moomoo_byok_tab(lang_key=lang_key)
 
     # [模块 12：免责声明]
     st.markdown("---")

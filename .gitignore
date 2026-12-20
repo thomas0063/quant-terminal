@@ -1,14 +1,40 @@
-# Python cache and virtual environment
+# Python bytecode & caches
 __pycache__/
 *.py[cod]
 *$py.class
-*.so
-.Python
-env/
-build/
-dist/
-venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
 .venv/
-.vscode/
-.idea/
-*.swp
+venv/
+env/
+
+# Secrets, tokens, private keys, and local credentials (Zero-Leak Redline)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*secret*
+*token*
+*credential*
+moomoo_*.json
+gemini_config.json
+.streamlit/secrets.toml
+
+# Local databases & ephemeral data caches
+*.db
+*.sqlite
+*.sqlite3
+quant_lab/cache/*.parquet
+quant_lab/cache/*.csv
+quant_lab/cache/*.pkl
+quant_lab/cache/vol_surface_snapshots/
+quant_lab/phase4_lab/rust_hotpath_template/target/
+
+# Backup snapshots & OS artifacts
+.DS_Store
+Thumbs.db
